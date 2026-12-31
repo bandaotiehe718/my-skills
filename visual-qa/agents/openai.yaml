@@ -1,4 +1,4 @@
 interface:
-  display_name: "可视化验收测试"
-  short_description: "按需求核对大屏、图表与接口数据，保留证据并输出中文测试报告"
-  default_prompt: "使用 $visual-qa 对指定页面执行只读验收，核对需求、接口和可见数据，列出证据和未验证项。"
+  display_name: "AI 可视化验收测试"
+  short_description: "观察真实页面并操作业务流程，核对视觉表现、数据回显和图表联动，输出中文验收报告"
+  default_prompt: "使用 $visual-qa 对指定页面进行可视化测试，根据实际画面探索并操作范围内的业务流程，核对操作前后画面、数据和接口，记录缺陷、证据及未验证项。"
