@@ -1,9 +1,14 @@
 """生成可视化验收报告。python3 report.py --schema 查看输入结构。"""
-import json, sys
+import json
+import os
+import sys
+import unicodedata
+from tempfile import TemporaryDirectory
 from collections import Counter
 from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.utils import get_column_letter
 
 base = '编号 模块 依据 检查点 条件及步骤 '
@@ -23,16 +28,82 @@ def require(ok, msg):
     if not ok:
         raise ValueError(msg)
 
+def evidence_files(value, directory, key):
+    """旧版文字证据照常写入。数组中的截图须能随报告目录一起移动。"""
+    if not isinstance(value, list):
+        return []
+    require(value, f'{key} 截图列表为空')
+    files = []
+    for name in value:
+        require(isinstance(name, str) and name.strip(), f'{key} 截图路径为空')
+        path = Path(name)
+        require(not path.is_absolute() and '..' not in path.parts
+                and not any(ch in name for ch in ':?#\\'), f'{key} 需要相对路径：{name}')
+        require(path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp'),
+                f'{key} 不支持的截图格式：{name}')
+        target = (directory / path).resolve()
+        require(directory in target.parents and target.is_file() and target.stat().st_size,
+                f'{key} 截图缺失、为空或超出报告目录：{name}')
+        files.append(path.as_posix())
+    return files
+
+
+def line_count(value, width):
+    # Excel 的列宽按字符计，中文通常占两个单位。给换行和内边距预留空间。
+    count = 0
+    for line in str(value).split('\n'):
+        units = sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1 for ch in line)
+        count += max(1, (units + width - 1) // width)
+    return count
+
+
+def jump(cell, sheet, address):
+    cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{sheet}'!{address}")
+    cell.font = Font(name='微软雅黑', size=11, color='135DAA', underline='single')
+
+
+def save_checked(wb, out):
+    # 先完整写入并回读，再独占发布。失败和并发重试不会留下半份报告。
+    with TemporaryDirectory(dir=out.parent) as folder:
+        temp = Path(folder) / 'report.xlsx'
+        wb.save(temp)
+        check = load_workbook(temp)
+        try:
+            require(wb.sheetnames == check.sheetnames, '工作表回读失败')
+            for sheet in wb:
+                saved = check[sheet.title]
+                require(saved.dimensions == sheet.dimensions, sheet.title + ' 行列数回读失败')
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        if cell.hyperlink:
+                            link = saved[cell.coordinate].hyperlink
+                            require(link and link.target == cell.hyperlink.target
+                                    and link.location == cell.hyperlink.location,
+                                    sheet.title + cell.coordinate + ' 链接回读失败')
+        finally:
+            check.close()
+        os.link(temp, out)
+
+
 def build(data, out):
+    out = Path(out)
+    directory = out.parent.resolve()
+    evidence = []
+    sources = []
     require(set(data)==set(schema) and isinstance(data['环境及范围'],str) and data['环境及范围'].strip(),'请按 --schema 填写环境及所有表')
     ids, failures, linked, risks, counts = set(), set(), set(), [], Counter()
     for name in checks+[bug]:
         require(isinstance(data[name],list),name)
-        for r in data[name]:
+        for row_num, r in enumerate(data[name], 2):
             require(set(r)==set(fields[name].split()), f'{name} 字段不符')
             key = r.get('编号',r.get('缺陷编号'))
             require(isinstance(key,str) and key.strip() and key not in ids,'编号为空或重复')
             ids.add(key)
+            files = evidence_files(r['证据'], directory, key)
+            if files:
+                sources.append((name, row_num, len(evidence) + 2, len(files)))
+                for number, path in enumerate(files, 1):
+                    evidence.append([key, name, r.get('检查点', r.get('缺陷标题')), number, path])
             if name==bug:
                 refs=r['关联检查编号']
                 require(isinstance(refs,list) and refs and set(refs)<=failures,key+' 只能关联失败项')
@@ -61,10 +132,19 @@ def build(data, out):
         ws=wb.create_sheet(title)
         ws.freeze_panes='B2'
         for i,row in enumerate([headers]+rows,1):
-            ws.row_dimensions[i].height=30 if i==1 else 70
+            lines = 1
             for j,v in enumerate(row,1):
-                if isinstance(v,list):
-                    v='、'.join(v)
+                if isinstance(v, list):
+                    if headers[j-1] == '证据':
+                        v = f'查看 {len(v)} 张截图'
+                    else:
+                        v = '、'.join(v)
+                column = get_column_letter(j)
+                if i == 1:
+                    width = 18 if v in ('编号','结论','优先级','模块','序号') else 36
+                    ws.column_dimensions[column].width = 54 if v in ('结果','截图文件') else width
+                else:
+                    lines = max(lines, line_count(v, int(ws.column_dimensions[column].width) - 4))
                 if isinstance(v,str):
                     require(len(v)<=32767,'请将长证据另存后引用路径')
                 c=ws.cell(i,j,v)
@@ -74,19 +154,26 @@ def build(data, out):
                 c.fill=PatternFill('solid',fgColor=color)
                 c.font=Font(name='微软雅黑',size=11,bold=i==1,color='FFFFFF' if i==1 else '16354A')
                 c.alignment=Alignment(vertical='center',wrap_text=True)
-                if i==1:
-                    ws.column_dimensions[get_column_letter(j)].width=18 if v in ('编号','结论','优先级','模块') else 36
+            ws.row_dimensions[i].height = 30 if i == 1 else min(409, max(42, 18 * lines + 12))
         ws.auto_filter.ref=ws.dimensions
     priorities=Counter(r['优先级'] for r in data[bug])
     sheet('测试结果汇总',['项目','结果'],[['环境及范围',data['环境及范围']],['检查点总数',sum(counts.values())]]+[[s,counts[s]] for s in states]+[['缺陷数',len(data[bug])]]+[[p,priorities[p]] for p in ('P0','P1','P2')])
     for name,cols in fields.items():
         sheet(name,cols.split(),[[r[k] for k in cols.split()] for r in data[name]])
     sheet('未验证及风险项',['编号','模块','检查点','原因及补测'],risks)
-    with Path(out).open('xb') as f:
-        wb.save(f)
-    check=load_workbook(out,read_only=True)
-    require(check.sheetnames==wb.sheetnames and check.worksheets[-1].max_row==len(risks)+1,'回读校验失败')
-    check.close()
+    if evidence:
+        sheet('证据索引', ['编号', '来源表', '检查点或缺陷', '序号', '截图文件'], evidence)
+        index = wb['证据索引']
+        for name, row_num, start, count in sources:
+            column = fields[name].split().index('证据') + 1
+            jump(wb[name].cell(row_num, column), index.title, f'A{start}')
+            for pos in range(start, start + count):
+                jump(index.cell(pos, 1), name, f'A{row_num}')
+                file_cell = index.cell(pos, 5)
+                file_cell.hyperlink = file_cell.value
+                file_cell.font = Font(name='微软雅黑', size=11, color='135DAA', underline='single')
+    save_checked(wb, out)
+
 
 if __name__=='__main__':
     if sys.argv[1:]==['--schema']:
