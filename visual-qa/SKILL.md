@@ -13,7 +13,7 @@ description: 对 Web 页面、业务系统和数据大屏执行 AI 可视化测�
 
 - 电商、信息流、日期、表单纠错、字符计数、表格、文件、编辑器、地图等，参照[典型页面的探索路径](references/visual-flows.md)。
 - 同名控件、弹窗、键盘、拖放、虚拟滚动、异步反馈或移动布局，参照[复杂交互的观察与复核](references/interaction-checks.md)。
-- 遇到遮挡、过期引用、等待超时、原生提示或新窗口，按[操作受阻后的恢复方法](references/recovery.md)判断原动作是否生效，再选最小恢复动作。
+- 遇到网络中断、遮挡、过期引用、等待超时、原生提示或新窗口，按[操作受阻后的恢复方法](references/recovery.md)判断原动作是否生效，再选最小恢复动作。
 - 列表进入详情、跨步确认、快速筛选或多标签回查，按[跨步骤数据核对](references/state-continuity.md)跟踪同一对象、请求批次和最终回显。
 - 视觉回归、主题切换、微小差异或动态区域干扰时，查阅[截图复拍与差异复核](references/comparison.md)。
 - 交付 Excel 时按[报告与截图索引](references/reporting.md)生成、校验和交付。
