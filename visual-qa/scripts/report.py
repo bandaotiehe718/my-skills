@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import unicodedata
+import warnings
 from tempfile import TemporaryDirectory
 from collections import Counter
 from pathlib import Path
@@ -10,6 +11,13 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.utils import get_column_letter
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+image_formats = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG', '.webp': 'WEBP'}
 
 base = '编号 模块 依据 检查点 条件及步骤 '
 end = '期望 实际 结论 证据 原因及补测'
@@ -28,22 +36,43 @@ def require(ok, msg):
     if not ok:
         raise ValueError(msg)
 
-def evidence_files(value, directory, key):
+def check_image(target, expected, key):
+    if Image is None:
+        warnings.warn('缺少 Pillow，仅检查截图路径和大小。交付前请逐张打开核对。')
+        return
+    try:
+        with Image.open(target) as image:
+            actual = image.format
+            image.verify()
+        # verify 检查文件结构，重新打开并解码才能发现部分像素数据截断。
+        with Image.open(target) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'{key} 截图无法完整读取：{target.name}') from exc
+    require(actual == expected, f'{key} 截图格式 {actual} 与扩展名不符：{target.name}')
+
+
+def evidence_files(value, directory, key, checked=None):
     """旧版文字证据照常写入。数组中的截图须能随报告目录一起移动。"""
-    if not isinstance(value, list):
+    if isinstance(value, str):
         return []
-    require(value, f'{key} 截图列表为空')
+    require(isinstance(value, list), f'{key} 证据应为文字或截图路径数组')
+    if checked is None:
+        checked = set()
     files = []
     for name in value:
         require(isinstance(name, str) and name.strip(), f'{key} 截图路径为空')
         path = Path(name)
         require(not path.is_absolute() and '..' not in path.parts
                 and not any(ch in name for ch in ':?#\\'), f'{key} 需要相对路径：{name}')
-        require(path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp'),
-                f'{key} 不支持的截图格式：{name}')
+        expected = image_formats.get(path.suffix.lower())
+        require(expected, f'{key} 不支持的截图格式：{name}')
         target = (directory / path).resolve()
         require(directory in target.parents and target.is_file() and target.stat().st_size,
                 f'{key} 截图缺失、为空或超出报告目录：{name}')
+        if (target, expected) not in checked:
+            check_image(target, expected, key)
+            checked.add((target, expected))
         files.append(path.as_posix())
     return files
 
@@ -90,6 +119,7 @@ def build(data, out):
     directory = out.parent.resolve()
     evidence = []
     sources = []
+    checked = set()
     require(set(data)==set(schema) and isinstance(data['环境及范围'],str) and data['环境及范围'].strip(),'请按 --schema 填写环境及所有表')
     ids, failures, linked, risks, counts = set(), set(), set(), [], Counter()
     for name in checks+[bug]:
@@ -97,16 +127,24 @@ def build(data, out):
         for row_num, r in enumerate(data[name], 2):
             require(set(r)==set(fields[name].split()), f'{name} 字段不符')
             key = r.get('编号',r.get('缺陷编号'))
-            require(isinstance(key,str) and key.strip() and key not in ids,'编号为空或重复')
+            require(isinstance(key, str) and key and key == key.strip() and key not in ids,
+                    f'{name} 第 {row_num} 行编号为空、首尾有空白或重复')
             ids.add(key)
-            files = evidence_files(r['证据'], directory, key)
+            value = r['证据']
+            if r.get('结论') == '未验证' and value is None:
+                value = ''
+            files = evidence_files(value, directory, key, checked)
+            if isinstance(value, list) and r.get('结论') != '未验证':
+                require(files, f'{key} 截图列表为空')
             if files:
                 sources.append((name, row_num, len(evidence) + 2, len(files)))
                 for number, path in enumerate(files, 1):
                     evidence.append([key, name, r.get('检查点', r.get('缺陷标题')), number, path])
             if name==bug:
                 refs=r['关联检查编号']
-                require(isinstance(refs,list) and refs and set(refs)<=failures,key+' 只能关联失败项')
+                require(isinstance(refs, list) and refs
+                        and all(isinstance(ref, str) and ref in failures for ref in refs),
+                        key+' 只能关联失败项')
                 linked.update(refs)
                 require(r['优先级'] in ('P0','P1','P2'),key+' 优先级有误')
                 required=fields[name].split()
@@ -136,7 +174,7 @@ def build(data, out):
             for j,v in enumerate(row,1):
                 if isinstance(v, list):
                     if headers[j-1] == '证据':
-                        v = f'查看 {len(v)} 张截图'
+                        v = f'查看 {len(v)} 张截图' if v else ''
                     else:
                         v = '、'.join(v)
                 column = get_column_letter(j)
